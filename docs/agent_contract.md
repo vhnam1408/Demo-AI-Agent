@@ -1,5 +1,27 @@
 # Khung LLM và Agent — hướng dẫn TASK-05
 
+## Trạng thái xác minh R01
+
+Người theo dõi xác minh nguồn: Nam (phạm vi R01). Moodle, hạn nộp chính thức,
+quy định nhóm 4 và cấu trúc ZIP: **UNVERIFIED**. Chưa có nguồn giảng viên/Moodle
+được xác thực trong bộ tài liệu hiện tại. Mốc kỹ thuật trong handoff và hạn nội
+bộ không phải xác nhận của giảng viên. Nam cần bổ sung nguồn/ngày truy cập khi
+nhận được; không dùng ngày audit làm hạn nộp.
+
+Hai CLI `--agent` và `--schedule` dùng cùng `step_event_to_json()` trong
+`agent_cli.cpp`, xuất đủ 11 trường StepEvent; trường optional vắng có JSON null.
+`model_response` giữ content, model_used, truncated, total_tokens, latency_ms.
+StepHook/Harness không thay kiểu hoặc lifetime.
+
+Hai CLI bật `setStrictJsonProtocol(true)`: chỉ nhận JSON decision, từ chối
+plain-text final bằng InvalidDecision. Caller AgentLoop cũ mặc định vẫn nhận
+plain-text final để giữ tương thích TASK-025; TASK-013 parser không đổi.
+Skill là hướng dẫn nghiệp vụ, không thay protocol, quyền tool hoặc xác nhận.
+Parser/Registry là cổng thực thi; test scripted không chứng minh model miễn
+nhiễm prompt injection. Thư mục runtime chuẩn là `skills/`; `skill/` là nội dung
+legacy còn giữ để đối chiếu. Lỗi canonical containment của SkillLoader thuộc
+R08/Anh, chưa sửa khi chưa thống nhất.
+
 ## 1. Nhiệm vụ và phạm vi
 
 TASK-05 thiết lập CMake và thiết kế giao diện `llm_client.h`, `agent_loop.h`,
@@ -82,9 +104,8 @@ File `.cpp` mới include đầy đủ Registry để gọi hàm của nó.
 Agent mượn Registry bằng con trỏ. Registry phải còn tồn tại trong suốt `run()`.
 Agent luôn gọi `registry.execute()`, không lấy Tool ra để bỏ qua kiểm tra quyền.
 
-Lưu ý cần trao đổi với Anh: tài liệu kiến trúc nói mặc định Denied nhưng code
-Registry hiện cho phép các Tool đã đăng ký khi allowlist rỗng. Lần sửa này giữ
-nguyên Registry của TASK-06; demo gọi `allowTool()` tường minh và kiểm tra `denyTool()`.
+Registry hiện mặc định Denied: tool phải được `allowTool()` tường minh mới chạy.
+`denyTool()` và allowlist rỗng đều chặn thực thi; demo kiểm tra cả hai trường hợp.
 Quyền chạy Tool cũng không thay thế xác nhận ghi lịch của người dùng.
 
 ## 6. Thống nhất với Harness — TASK-08
@@ -105,13 +126,20 @@ Harness đăng ký lambda qua `setStepHook()`. Agent không include lớp Harnes
 | `duration_ms` | Thời gian từ đầu bước đến trước callback, bao gồm Tool nếu có. |
 | `is_loop_warning`, `loop_message` | Cảnh báo và mô tả lặp. |
 | `error_message` | Lỗi khiến Agent dừng, như lỗi LLM hoặc lặp nghiêm trọng. |
+| `terminal_status` | Optional trạng thái kết thúc ở event cuối; không có event kết thúc riêng. |
+| `model_response` | Optional response gốc, model_used, token/latency và cờ truncated nếu backend cung cấp. |
 
 Điểm cần báo Ân: `decision` nay là `std::optional<AgentDecision>`, phải kiểm tra
 có giá trị trước khi đọc. `tool_result->success == false` là lỗi Tool có thể
 phục hồi; `error_message` dùng cho lỗi khiến Agent dừng.
 
-Callback chạy đồng bộ, không nên ném exception. Tham chiếu sự kiện chỉ sống trong
-lời gọi callback; Harness muốn lưu thì copy sang cấu trúc trajectory của mình.
+Callback chạy đồng bộ trên thread gọi `run()`, không nên ném exception. Nếu hook
+ném exception, exception truyền nguyên ra `run()`, không retry, không bắt đầu bước
+sau và không gọi `onFinished()`. `lastResult().status` vẫn là `Running` do lượt chạy
+bị ngắt trước `finish()`; caller phải xử lý exception, không dùng nó làm kết quả hoàn tất.
+Tham chiếu sự kiện chỉ sống trong lời gọi callback; Harness muốn lưu thì copy sang
+cấu trúc trajectory của mình. Contract đầy đủ, ví dụ và log bàn giao ở
+[Agent nền tảng](AGENT_FOUNDATION_HANDOFF.md).
 
 ## 7. Giới hạn và những phần làm sau
 
@@ -123,7 +151,14 @@ lời gọi callback; Harness muốn lưu thì copy sang cấu trúc trajectory 
   luồng MVP đề cương → lịch học thuộc TASK-29.
 - TASK-33: hoàn thiện thuật toán Generic Repeat/Ping-Pong và các trường hợp biên.
 
-LoopDetector vẫn giữ thuật toán cũ; không tuyên bố đã hoàn thiện TASK-33.
+LoopDetector mặc định giữ Repeat Warning/Critical ở action 2/4 và Ping-Pong
+ở action 4/6. Với Config tùy chỉnh, Repeat đếm action; Ping-Pong Warning đếm
+`max(2, warning_threshold)` cặp AB, Critical đếm
+`max(2, warning_threshold, critical_threshold/2+1)` cặp. Đây là cách giữ tương
+thích ngưỡng Critical cũ. `count` là action với Repeat, cặp với Ping-Pong.
+Constructor từ chối ngưỡng 0, warning > critical, critical > INT_MAX và capacity
+nhỏ hơn cả critical Repeat lẫn hai lần số cặp Critical. Threshold 1 của Repeat
+có hiệu lực ngay action đầu. `reset()` xóa history, giữ Config.
 Demo dùng parser giả và Tool giả, chưa đọc dữ liệu học tập thật hoặc ghi lịch.
 
 ## 8. Build và xem demo

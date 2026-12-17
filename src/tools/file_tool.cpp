@@ -39,6 +39,29 @@ std::string extractPath(std::string_view input) {
     return trimmed;
 }
 
+// Hàm tiện ích: Chuyển chuỗi UTF-8 sang std::filesystem::path an toàn trên Windows & POSIX
+std::filesystem::path pathFromUtf8(std::string_view text) {
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+// Hàm tiện ích: Kiểm tra containment theo thành phần đường dẫn (chống sibling prefix bypass)
+bool isPathWithinRoot(const std::filesystem::path& root, const std::filesystem::path& target) {
+    std::error_code ec;
+    const auto canonicalRoot = std::filesystem::weakly_canonical(root, ec);
+    if (ec || canonicalRoot.empty()) return false;
+
+    const auto canonicalTarget = std::filesystem::weakly_canonical(target, ec);
+    if (ec || canonicalTarget.empty()) return false;
+
+    const auto relative = canonicalTarget.lexically_relative(canonicalRoot);
+    if (relative.empty()) return false;
+    if (relative == std::filesystem::path(".")) {
+        return canonicalTarget == canonicalRoot;
+    }
+    return !relative.is_absolute() && *relative.begin() != std::filesystem::path("..");
+}
+
 } // namespace
 
 // ============================================================================
@@ -67,19 +90,8 @@ std::filesystem::path FileToolBase::resolvePath(const std::filesystem::path& tar
 
 bool FileToolBase::isPathSafe(const std::filesystem::path& targetPath) const {
     try {
-        // Chuyển thành đường dẫn tuyệt đối
         const auto absolutePath = resolvePath(targetPath);
-
-        // weakly_canonical: Phân giải các thành phần `.` và `..` ngay cả khi file chưa tồn tại
-        const auto canonicalTarget = std::filesystem::weakly_canonical(absolutePath);
-        const auto canonicalRoot = std::filesystem::weakly_canonical(workspaceRoot_);
-
-        // Chuẩn hóa chuỗi biểu diễn đường dẫn theo cú pháp chuẩn của hệ điều hành
-        const auto rootStr = canonicalRoot.lexically_normal().string();
-        const auto targetStr = canonicalTarget.lexically_normal().string();
-
-        // Đường dẫn an toàn khi và chỉ khi nó là đường con của workspaceRoot
-        return targetStr.starts_with(rootStr);
+        return isPathWithinRoot(workspaceRoot_, absolutePath);
     } catch (...) {
         // Mọi ngoại lệ phát sinh trong quá trình chuẩn hóa đều bị coi là không an toàn
         return false;
@@ -108,8 +120,8 @@ ToolResult ReadFileTool::execute(std::string_view input) {
         return {false, "Error: File path is empty."};
     }
 
-    // Kiểm tra bảo mật Path Traversal
-    const std::filesystem::path targetPath(pathStr);
+    // Kiểm tra bảo mật Path Traversal (hỗ trợ đường dẫn UTF-8/Unicode)
+    const std::filesystem::path targetPath = pathFromUtf8(pathStr);
     if (!isPathSafe(targetPath)) {
         return {false, "Access Denied: Path traversal detected or path outside workspace: " + pathStr};
     }
@@ -186,14 +198,17 @@ ToolResult WriteFileTool::execute(std::string_view input) {
         return {false, "Error: File path is empty."};
     }
 
-    // Kiểm tra bảo mật Path Traversal
-    const std::filesystem::path targetPath(pathStr);
+    // Kiểm tra bảo mật Path Traversal (hỗ trợ đường dẫn UTF-8/Unicode)
+    const std::filesystem::path targetPath = pathFromUtf8(pathStr);
     if (!isPathSafe(targetPath)) {
         return {false, "Access Denied: Path traversal detected or path outside workspace: " + pathStr};
     }
 
     const auto resolved = resolvePath(targetPath);
     std::error_code ec;
+    if (std::filesystem::is_directory(resolved, ec)) {
+        return {false, "Error: Target path is a directory, not a file: " + pathStr};
+    }
 
     // Tự động khởi tạo cấu trúc thư mục cha nếu chưa tồn tại
     if (resolved.has_parent_path()) {

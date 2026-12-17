@@ -1,6 +1,7 @@
 """Kiểm tra HTTP và CLI bằng server cục bộ, không cần model/Ollama thật."""
 import base64
 import json
+import os
 import socket
 from pathlib import Path
 import subprocess
@@ -46,6 +47,12 @@ class Handler(BaseHTTPRequestHandler):
             body = []
         elif model == "null-json":
             body = None
+        elif model == "done-reason-null":
+            body["done_reason"] = None
+        elif model == "empty-content":
+            body["message"] = {"content": ""}
+        elif model == "ok-with-error":
+            body = {"error": "backend overloaded"}
         elif model == "disconnect":
             self.connection.shutdown(socket.SHUT_RDWR)
             self.connection.close()
@@ -87,10 +94,12 @@ try:
         image.write_bytes(b"image bytes for transport check")
         output = root / "result.json"
 
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("EDUSCHEDULE_")}
+
         def run(model, mode, source, success=True, extra=()):
             command = [app, "--url", url, "--model", model, mode, str(source),
                        "--output", str(output), *extra]
-            completed = subprocess.run(command, capture_output=True, timeout=10)
+            completed = subprocess.run(command, capture_output=True, timeout=10, env=clean_env)
             assert (completed.returncode == 0) == success, completed.stderr
             return completed
 
@@ -112,7 +121,7 @@ try:
         run("valid", "--text", root / "missing.txt", success=False)
         # Hai chế độ đầu vào cùng lúc phải bị từ chối.
         bad_args = subprocess.run([app, "--model", "valid", "--text", str(text),
-                                   "--image", str(image)], capture_output=True, timeout=10)
+                                   "--image", str(image)], capture_output=True, timeout=10, env=clean_env)
         assert bad_args.returncode != 0
         for option, value in [("--temperature", "nan"), ("--temperature", "-1"),
                               ("--max-tokens", "1.5"), ("--timeout-ms", "100abc"),
@@ -131,7 +140,7 @@ try:
         for model, success in [("valid", True), ("bad-json", False)]:
             lines = [url, model, "0.25", "128", "300000", "Study OOP", str(output), ""]
             completed = subprocess.run([app], input=("\n".join(lines) + "\n").encode(),
-                                       cwd=root, capture_output=True, timeout=10)
+                                       cwd=root, capture_output=True, timeout=10, env=clean_env)
             assert (completed.returncode == 0) == success, completed.stderr
             if success:
                 saved = json.loads(output.read_text())

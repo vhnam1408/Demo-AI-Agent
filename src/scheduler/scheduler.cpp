@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +23,29 @@ int slotMinutes(const TimeSlot& slot) {
             slot.end - slot.start
         ).count()
     );
+}
+
+int remainingDailyStudyBudget(
+    const Schedule& schedule,
+    TimePoint slotStart,
+    const DailyStudyWindow& window
+) {
+    if (!window.maxDailyStudyMinutes.has_value()) {
+        return std::numeric_limits<int>::max();
+    }
+    const auto targetDay = std::chrono::floor<std::chrono::days>(slotStart + window.utcOffset);
+    int usedMinutes = 0;
+    for (const StudySession& session : schedule.studySessions) {
+        if (!occupiesTime(session.status) || !session.time.isValid()) {
+            continue;
+        }
+        const auto sessionDay = std::chrono::floor<std::chrono::days>(
+            session.time.start + window.utcOffset);
+        if (sessionDay == targetDay) {
+            usedMinutes += slotMinutes(session.time);
+        }
+    }
+    return std::max(0, static_cast<int>(window.maxDailyStudyMinutes->count()) - usedMinutes);
 }
 
 void appendViolationReasons(
@@ -236,6 +261,11 @@ SchedulingResult Scheduler::createProposal(
             for (const TimeSlot& slot : slots) {
                 TimePoint cursor = slot.start;
                 while (remaining > 0 && cursor < slot.end) {
+                    const int dailyBudget = remainingDailyStudyBudget(
+                        proposal, cursor, validator_->studyWindow());
+                    if (dailyBudget <= 0) {
+                        break;
+                    }
                     const int capacity = static_cast<int>(
                         std::chrono::duration_cast<std::chrono::minutes>(
                             slot.end - cursor
@@ -248,6 +278,7 @@ SchedulingResult Scheduler::createProposal(
                     const int chunk = std::min({
                         remaining,
                         capacity,
+                        dailyBudget,
                         static_cast<int>(
                             config_.preferredSessionLength.count()
                         )
@@ -423,11 +454,16 @@ SchedulingResult Scheduler::createRecoveryProposal(
     for (const auto& slot : slots) {
         TimePoint cursor = slot.start;
         while (remaining > 0 && cursor < slot.end) {
+            const int dailyBudget = remainingDailyStudyBudget(
+                proposal, cursor, validator_->studyWindow());
+            if (dailyBudget <= 0) {
+                break;
+            }
             const int capacity = slotMinutes({cursor, slot.end});
             if (capacity <= 0) {
                 break;
             }
-            const int chunk = std::min({remaining, capacity,
+            const int chunk = std::min({remaining, capacity, dailyBudget,
                 static_cast<int>(config_.preferredSessionLength.count())});
             StudySession candidate{
                 makeSessionId(task.id, proposal), task.id,
@@ -593,28 +629,23 @@ std::vector<TimeSlot> Scheduler::findAvailableSlots(
         if (windowEnd <= windowStart) {
             continue;
         }
-
+        auto fixedSlots = schedule.fixedEvents | std::views::transform([](const FixedEvent& event) -> const TimeSlot& {
+            return event.time;
+        });
+        auto studySlots = schedule.studySessions | std::views::filter([](const StudySession& session) {
+            return occupiesTime(session.status);
+        }) | std::views::transform([](const StudySession& session) -> const TimeSlot& {
+            return session.time;
+        });
         std::vector<TimeSlot> occupied;
-        for (const FixedEvent& event : schedule.fixedEvents) {
-            if (event.time.start < windowEnd
-                && windowStart < event.time.end) {
+        for(const TimeSlot& time: std::views::concat(fixedSlots, studySlots)){
+            if(time.start < windowEnd && windowStart < time.end){
                 occupied.push_back({
-                    std::max(event.time.start, windowStart),
-                    std::min(event.time.end, windowEnd)
+                    std::max(time.start, windowStart),
+                    std::min(time.end, windowEnd)
                 });
             }
         }
-        for (const StudySession& session : schedule.studySessions) {
-            if (occupiesTime(session.status)
-                && session.time.start < windowEnd
-                && windowStart < session.time.end) {
-                occupied.push_back({
-                    std::max(session.time.start, windowStart),
-                    std::min(session.time.end, windowEnd)
-                });
-            }
-        }
-
         std::sort(
             occupied.begin(),
             occupied.end(),

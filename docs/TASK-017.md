@@ -27,7 +27,7 @@ src/agent/deadline_extractor.cpp            Triển khai module
 tests/deadline_extractor/                   Build và bộ kiểm thử
 tests/fixtures/deadline_extractor/          Dữ liệu mẫu và đáp án
 tests/fixtures/deadline_extractor/regression/ Output cũ và ví dụ hồi quy
-config/deadline_extractor/                  Schema dữ liệu
+config/deadline_response.schema.json         Schema dữ liệu
 ```
 
 Mã TASK-017 vẫn được giữ trong branch, báo cáo và tên các bài kiểm thử để truy vết.
@@ -107,7 +107,7 @@ Ví dụ đầu ra kỳ vọng (rút gọn, **không phải kết quả executab
 ```
 
 Chuỗi date_text được chuẩn hóa bằng C++ từ bằng chứng, không tin ngày chuẩn hóa do
-model tự tạo. Schema tham khảo ở `config/deadline_extractor/deadline_response.schema.json`.
+model tự tạo. Schema tham khảo ở `config/deadline_response.schema.json`.
 C++ dùng giới hạn 8192 **bytes** cho mỗi string, nghiêm ngặt hơn giới hạn ký tự của
 schema JSON tham khảo. Lỗi cấu trúc làm cả response lỗi; lỗi semantic được giữ trên item.
 

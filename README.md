@@ -120,7 +120,7 @@ tới constructor và `SkillLoader::load`. Lệnh
 | `include/`, `src/` | Agent, Client, Tool, Harness, Scheduler và domain model; giữ cấu trúc hiện có. |
 | `skills/` | Skill Markdown; hiện chỉ có placeholder, thiếu loader runtime. |
 | `tests/` | Unit/integration test; fixture tại `tests/fixtures/`, một phần fixture tại `assets/`. |
-| `benchmark/` | Hiện chỉ có `.gitkeep`; chưa có bộ task benchmark hoặc điểm chạy evaluation. |
+| `benchmark/` | Danh sách ca đánh giá trong `tasks.json`, fixture và mã nguồn runner `run_eval.cpp`. |
 | `assets/` | Đầu vào text/ảnh, mock web search và fixture TASK-013 được Git theo dõi. |
 | `config/` | Schema deadline response có nội dung; ba JSON ở gốc hiện rỗng, chưa dùng làm cấu hình chạy được. |
 | `docs/` | Hợp đồng Agent, kiến trúc/sơ đồ, TASK-013/017/021/025, ghi chú persistence và bàn giao CORE-01A. |

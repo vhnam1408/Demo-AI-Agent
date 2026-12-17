@@ -318,10 +318,122 @@ int main() {
               && starts.at("A") < starts.at("B"),
           "high priority cannot override dependency readiness");
 
+    // REM-503: maxDailyStudyMinutes constraint tests (8 cases)
+    {
+        // 1. Invalid limit (0, negative, > 24h) rejected by DailyStudyWindow::isValid & ctor
+        DailyStudyWindow badZero{8h, 22h, 7h, 0min};
+        check(!badZero.isValid(), "maxDailyStudyMinutes=0 must be invalid");
+        DailyStudyWindow badNeg{8h, 22h, 7h, -30min};
+        check(!badNeg.isValid(), "negative maxDailyStudyMinutes must be invalid");
+        DailyStudyWindow badHuge{8h, 22h, 7h, 25h};
+        check(!badHuge.isValid(), "maxDailyStudyMinutes > 24h must be invalid");
+        bool threwInvalidLimit = false;
+        try {
+            ConstraintValidator invalidVal(badZero);
+            (void)invalidVal;
+        } catch (const std::invalid_argument&) {
+            threwInvalidLimit = true;
+        }
+        check(threwInvalidLimit, "ConstraintValidator must throw on invalid maxDailyStudyMinutes");
+
+        // 2. Exactly at limit (180 min limit, 180 min task on Day 1) -> Scheduled
+        DailyStudyWindow cappedWindow{8h, 22h, 7h, 180min};
+        auto cappedValidator = std::make_shared<ConstraintValidator>(cappedWindow);
+        Scheduler cappedScheduler(cappedValidator, strategy);
+
+        std::vector<Task> exactTask{
+            {"LIM_EQ", "Exact 180m", "OOP", now + 10h, 180, 180, Priority::High, TaskStatus::Todo, {}}
+        };
+        const auto exactRes = cappedScheduler.createProposal({exactTask, emptySchedule, now, now + 10h});
+        check(exactRes.status == SchedulingStatus::Scheduled, "Exactly at daily limit must succeed");
+
+        // 3. Below limit (120 min < 180 min limit) -> Scheduled
+        std::vector<Task> belowTask{
+            {"LIM_BELOW", "Below 120m", "OOP", now + 10h, 120, 120, Priority::Mid, TaskStatus::Todo, {}}
+        };
+        const auto belowRes = cappedScheduler.createProposal({belowTask, emptySchedule, now, now + 10h});
+        check(belowRes.status == SchedulingStatus::Scheduled, "Below daily limit must succeed");
+
+        // 4. Direct ConstraintValidator check: above limit on single day -> DailyStudyLimitExceeded
+        Schedule dayOccupied;
+        dayOccupied.studySessions.push_back({"S_LOCKED", "LIM_EQ", {now, now + 2h}, true, SessionStatus::Planned});
+        StudySession overSession{"S_OVER", "LIM_EQ", {now + 2h, now + 4h}, false, SessionStatus::Planned};
+        const auto overVal = cappedValidator->validateStudySession(overSession, dayOccupied, exactTask[0], now);
+        check(!overVal.isValid() && std::any_of(overVal.violations.begin(), overVal.violations.end(),
+            [](const ConstraintViolation& v) { return v.code == ConstraintViolationCode::DailyStudyLimitExceeded; }),
+            "Session exceeding maxDailyStudyMinutes must report DailyStudyLimitExceeded");
+
+        // 5. Multiple sessions across multiple days: 300 min with 180 min/day cap spans 2 days cleanly
+        std::vector<Task> multiDayTasks{
+            {"MD1", "Part 1", "OOP", now + 36h, 150, 150, Priority::High, TaskStatus::Todo, {}},
+            {"MD2", "Part 2", "OOP", now + 36h, 150, 150, Priority::Mid, TaskStatus::Todo, {}}
+        };
+        Schedule withFixedAndLocked;
+        withFixedAndLocked.fixedEvents.push_back({"FE_DAY1", "Lecture", {now + 1h, now + 2h}});
+        withFixedAndLocked.studySessions.push_back({"S_MD1_LOCK", "MD1", {now, now + 1h}, true, SessionStatus::Planned});
+        const auto multiDayRes = cappedScheduler.createProposal({
+            multiDayTasks, withFixedAndLocked, now, now + 36h
+        });
+        check(multiDayRes.status == SchedulingStatus::Scheduled,
+              "300m total across 2 days with 180m/day cap must be Scheduled");
+        std::unordered_map<long long, int> perDayMinutes;
+        for (const auto& s : multiDayRes.proposedSchedule.studySessions) {
+            if (s.status == SessionStatus::Planned || s.status == SessionStatus::Completed) {
+                const auto dayIdx = std::chrono::floor<std::chrono::days>(s.time.start + 7h)
+                    .time_since_epoch().count();
+                perDayMinutes[dayIdx] += minutes(s.time);
+            }
+        }
+        check(perDayMinutes.size() >= 2, "Must spill across at least 2 days under daily limit");
+        for (const auto& [dayIdx, mins] : perDayMinutes) {
+            (void)dayIdx;
+            check(mins <= 180, "No day may exceed maxDailyStudyMinutes (180m)");
+        }
+
+        // 6. Infeasible due to daily limit (same day deadline, 180m already locked, task needs 60m more)
+        std::vector<Task> blockedByCap{
+            {"CAP_INF", "Need 240m in 1 day", "OOP", now + 10h, 240, 240, Priority::High, TaskStatus::Todo, {}}
+        };
+        Schedule fullDayCap;
+        fullDayCap.studySessions.push_back({"S_CAP_LOCK", "CAP_INF", {now, now + 3h}, true, SessionStatus::Planned});
+        const auto infCapRes = cappedScheduler.createProposal({
+            blockedByCap, fullDayCap, now, now + 10h
+        });
+        check(infCapRes.status == SchedulingStatus::Infeasible,
+              "Task needing more minutes than daily limit before same-day deadline must be Infeasible");
+        check(blockedByCap[0].deadline == now + 10h, "Official deadline must never be shifted");
+
+        // 7. Recovery under daily limit: Day 1 has 120m locked (60m budget left), missed 90m -> 60m Day 1 + 30m Day 2
+        std::vector<Task> recTasks{
+            {"REC_CAP", "Recover under cap", "OOP", now + 36h, 210, 210, Priority::High, TaskStatus::Todo, {}}
+        };
+        Schedule recSched;
+        recSched.studySessions.push_back({"S_REC_LOCK", "REC_CAP", {now, now + 2h}, true, SessionStatus::Planned});
+        recSched.studySessions.push_back({"S_REC_MISS", "REC_CAP", {now - 2h, now - 30min}, false, SessionStatus::Missed});
+        const auto recCapRes = cappedScheduler.createRecoveryProposal({
+            recTasks, recSched, "S_REC_MISS", now, now + 36h
+        });
+        check(recCapRes.status == SchedulingStatus::Scheduled,
+              "Recovery under daily cap across 2 days must succeed");
+        std::unordered_map<long long, int> recPerDay;
+        for (const auto& s : recCapRes.proposedSchedule.studySessions) {
+            if (s.status == SessionStatus::Planned) {
+                const auto dayIdx = std::chrono::floor<std::chrono::days>(s.time.start + 7h)
+                    .time_since_epoch().count();
+                recPerDay[dayIdx] += minutes(s.time);
+            }
+        }
+        for (const auto& [dayIdx, mins] : recPerDay) {
+            (void)dayIdx;
+            check(mins <= 180, "Recovery must respect maxDailyStudyMinutes per day");
+        }
+    }
+
     std::cout
         << "PASS: five tasks scheduled without overlap\n"
         << "Created sessions: " << sessions.size() << '\n'
-        << "PASS: explanations, partial/infeasible results, retained work and priority\n";
+        << "PASS: explanations, partial/infeasible results, retained work and priority\n"
+        << "PASS: REM-503 maxDailyStudyMinutes constraint tests\n";
 
     return EXIT_SUCCESS;
 }

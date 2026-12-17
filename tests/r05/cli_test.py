@@ -2,6 +2,7 @@
 import base64
 import copy
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ NOW = int(datetime(2026, 12, 10, 1, tzinfo=timezone.utc).timestamp())
 records = []
 source_text = TEXT
 extra_items = []
+image_fallback_items = []
 failure = False
 
 
@@ -35,13 +37,22 @@ class Handler(BaseHTTPRequestHandler):
         if len(request['messages']) == 1:
             content = 'legacy OK'
         elif request['messages'][1]['content'].startswith('SOURCE_ID:'):
-            content = json.dumps({'items': [dict(kind='submission', course='OOP', title='Báo cáo',
-                date_text=source_text, location=None, evidence=source_text), *extra_items]}, ensure_ascii=False)
+            if 'SOURCE_TEXT:\n(none)' in request['messages'][1]['content']:
+                content = json.dumps({'items': image_fallback_items}, ensure_ascii=False)
+            else:
+                content = json.dumps({'items': [dict(kind='submission', course='OOP', title='Báo cáo',
+                    date_text=source_text, location=None, evidence=source_text), *extra_items]}, ensure_ascii=False)
         else:
             previous = sum(m['role'] == 'assistant' for m in request['messages'])
-            check_only = 'Do not call schedule_solver.' in request['messages'][1]['content']
+            user_goal = request['messages'][1]['content']
+            check_only = 'Do not call schedule_solver.' in user_goal
+            recovery_mode = '"operation":"recovery_preview"' in user_goal
             if previous == 0 and not check_only:
-                content = json.dumps({'tool_name': 'schedule_solver', 'arguments': {'operation': 'preview'}})
+                if recovery_mode:
+                    content = json.dumps({'tool_name': 'schedule_solver',
+                                          'arguments': {'operation': 'recovery_preview', 'missed_session_id': 'S_MISS'}})
+                else:
+                    content = json.dumps({'tool_name': 'schedule_solver', 'arguments': {'operation': 'preview'}})
             elif previous == 0 or previous == 1 and not check_only:
                 content = json.dumps({'tool_name': 'conflict_checker', 'arguments': {}})
             else:
@@ -72,13 +83,15 @@ try:
         root = Path(folder)
         counter = 0
 
-        def run(data=None, resume=None, replies=None, cancel=False, output=None):
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('EDUSCHEDULE_')}
+
+        def run(data=None, resume=None, replies=None, cancel=False, output=None, extra_args=()):
             global counter
             counter += 1
             result_path = output or root / f'result-{counter}.json'
             command = [str(APP), '--schedule', '--model', 'r05-mock:4b', '--url',
                 f'http://127.0.0.1:{server.server_port}', '--skills-dir', str(REPO / 'skills'),
-                '--output', str(result_path)]
+                '--output', str(result_path), *extra_args]
             if resume:
                 command += ['--resume', str(resume)]
             else:
@@ -91,7 +104,7 @@ try:
                 command += ['--answers', str(reply_path)]
             if cancel:
                 command += ['--cancel']
-            completed = subprocess.run(command, cwd=root, capture_output=True, timeout=30)
+            completed = subprocess.run(command, cwd=root, capture_output=True, timeout=30, env=clean_env)
             assert result_path.is_file(), completed.stderr.decode('utf-8', errors='replace')
             return json.loads(result_path.read_text(encoding='utf-8')), result_path, completed.returncode
 
@@ -127,7 +140,7 @@ try:
             text_file = root / 'legacy.txt'; text_file.write_text('hello', encoding='utf-8')
             done = subprocess.run([str(APP), '--model', 'legacy-mock', '--url',
                 f'http://127.0.0.1:{server.server_port}', '--text', str(text_file),
-                '--output', str(root / 'legacy.json')], capture_output=True, timeout=10)
+                '--output', str(root / 'legacy.json')], capture_output=True, timeout=10, env=clean_env)
             assert done.returncode == 0 and 'think' not in records[0]
 
         check('R05-think-option-preserves-legacy-client-default', legacy_default)
@@ -370,6 +383,28 @@ try:
 
         check('R05-fixed-image-verified-before-solver', visual_fixed_resume)
 
+        def image_fallback_split_pass():
+            global extra_items, image_fallback_items
+            req = request()
+            req['image'] = str(REPO / 'assets/timetable.png')
+            extra_items = []
+            image_fallback_items = [dict(
+                kind='class', course='OOP', title='Class',
+                date_text='10/12/2026 08:00-09:00 UTC+07:00', location='E203',
+                evidence='10/12/2026 08:00-09:00 UTC+07:00 OOP Class E203')]
+            try:
+                first, _, code = run(req)
+                assert code == 3 and first['status'] == 'needs_confirmation' and not first['events']
+                assert len(records) == 2 and records[1]['messages'][1]['images']
+                assert len(first['extraction']['items']) == 2
+                assert first['extraction']['items'][1]['kind'] == 'class'
+                assert first['extraction']['items'][1]['location'] == 'E203'
+                assert first['fixed_event_questions'][0]['item_index'] == 1
+            finally:
+                image_fallback_items = []
+
+        check('R05-image-fallback-split-pass', image_fallback_split_pass)
+
         def duplicate_fixed():
             req = fixed_request(); req['fixed_event_details'] = [interval()]
             existing = dict(id='existing', title='class', start_utc_seconds=NOW, end_utc_seconds=NOW + 3600)
@@ -417,6 +452,33 @@ try:
                 and 'total_tokens' in e['model_response'] for e in data['events'])
 
         check('R01-schedule-full-StepEvent-JSON', step_event_schema)
+
+        def recovery_preview_cli():
+            req = request()
+            req['operation'] = 'recovery_preview'
+            req['missed_session_id'] = 'S_MISS'
+            req['current_schedule']['study_sessions'] = [dict(
+                id='S_MISS', task_id='T1', start_utc_seconds=NOW - 3600,
+                end_utc_seconds=NOW, is_locked=False, status='Missed')]
+            data, _, code = run(req, extra_args=('--timeout-ms', '60000', '--connect-timeout-ms', '5000', '--insecure'))
+            assert code == 0 and data['status'] == 'completed'
+            assert data['solver']['operation'] == 'recovery_preview'
+            assert data['solver']['status'] == 'Scheduled' and data['schedule_valid']
+            assert tool_names(data) == ['schedule_solver', 'conflict_checker']
+
+        check('R05-recovery-preview-and-ngrok-flags', recovery_preview_cli)
+
+        def export_ics_and_sqlite():
+            ics_path = root / 'r05_export.ics'
+            db_path = root / 'r05_tasks.db'
+            data, _, code = run(request(), extra_args=('--export-ics', str(ics_path), '--db', str(db_path)))
+            assert code == 0 and data['schedule_valid']
+            assert data['ics_export']['success'] is True and ics_path.is_file()
+            ics_text = ics_path.read_text(encoding='utf-8')
+            assert 'BEGIN:VCALENDAR' in ics_text and 'BEGIN:VEVENT' in ics_text
+            assert data.get('storage') == 'sqlite' and db_path.is_file()
+
+        check('R05-optional-export-ics-and-sqlite', export_ics_and_sqlite)
 finally:
     server.shutdown(); server.server_close(); thread.join()
 

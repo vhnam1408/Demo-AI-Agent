@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.30)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Project: EduSchedule-Agent (Milestone G1: Architecture Freeze - TASK-05)
@@ -83,43 +83,66 @@ add_library(scheduler_core STATIC
     src/tools/ScheduleSolverTool.cpp
     src/tools/ConflictCheckerTool.cpp
 )
+set_property(TARGET scheduler_core PROPERTY CXX_STANDARD 26)
 target_include_directories(scheduler_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-add_executable(ai_agent
-    src/main.cpp
-    src/agent/agent_cli.cpp
-    src/agent/schedule_cli.cpp
-    src/agent/deadline_extractor.cpp
-    src/agent/deadline_confirmation.cpp
+# Thư viện tool/model/client dùng chung cho cả ai_agent và benchmark runner run_eval (REM-502).
+add_library(eduschedule_tools STATIC
     src/models/Task.cpp
     src/models/TaskRepository.cpp
     src/tools/calculator_tool.cpp
+    src/tools/file_tool.cpp
+    src/tools/exec_tool.cpp
+    src/tools/web_search_tool.cpp
+    src/tools/ics_exporter_tool.cpp
+    src/tools/task_decomposer.cpp
+    src/tools/task_management_tool.cpp
+    src/tools/TaskLookupTool.cpp
+    src/harness/trajectory.cpp
     src/client/ollama_client.cpp
 )
-
-target_link_libraries(ai_agent PRIVATE
+target_link_libraries(eduschedule_tools PUBLIC
     agent_core
     scheduler_core
     CURL::libcurl
 )
-
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_libraries(eduschedule_tools PUBLIC stdc++exp)
+endif()
 if(SQLite3_FOUND)
+    target_sources(eduschedule_tools PRIVATE
+        src/models/sqlite_task_repository.cpp
+        src/tools/memory_tool.cpp
+    )
+    target_compile_definitions(eduschedule_tools PUBLIC EDUSCHEDULE_HAS_SQLITE=1)
     if(TARGET SQLite3::SQLite3)
-        target_link_libraries(ai_agent PRIVATE SQLite3::SQLite3)
+        target_link_libraries(eduschedule_tools PUBLIC SQLite3::SQLite3)
     elseif(TARGET SQLite::SQLite3)
-        target_link_libraries(ai_agent PRIVATE SQLite::SQLite3)
+        target_link_libraries(eduschedule_tools PUBLIC SQLite::SQLite3)
     endif()
 endif()
-
 if(WIN32)
-    target_link_libraries(ai_agent PRIVATE
+    target_link_libraries(eduschedule_tools PUBLIC
         ws2_32
         wldap32
         crypt32
     )
 endif()
+
+add_executable(ai_agent
+    src/main.cpp
+    src/agent/agent_cli.cpp
+    src/agent/schedule_cli.cpp
+    src/agent/api_cli.cpp
+    src/agent/deadline_extractor.cpp
+    src/agent/deadline_confirmation.cpp
+)
+
+target_link_libraries(ai_agent PRIVATE
+    eduschedule_tools
+)
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Tên chạy cũ; Windows có đuôi .exe, Linux/Kaggle không có đuôi.
@@ -219,18 +242,17 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME harness_contract COMMAND harness_contract_test)
 
-    # CORE-04A: runner benchmark offline, xuất trajectory và eval_summary.json.
+    # REM-502: runner benchmark hỗ trợ cả --mode offline/mock và --mode ollama với bộ ToolRegistry thật.
     add_executable(run_eval
         benchmark/run_eval.cpp
-        src/harness/trajectory.cpp
     )
-    target_link_libraries(run_eval PRIVATE agent_core)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_link_libraries(run_eval PRIVATE stdc++exp)
-    endif()
-    add_test(NAME run_eval_offline COMMAND run_eval
-        --tasks ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/tasks.json
-        --output ${CMAKE_BINARY_DIR}/run_eval_output)
+    target_link_libraries(run_eval PRIVATE eduschedule_tools)
+    add_test(NAME run_eval_offline
+        COMMAND run_eval
+            --mode offline
+            --tasks ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/tasks.json
+            --output ${CMAKE_BINARY_DIR}/run_eval_output
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     if(SQLite3_FOUND)
         add_executable(memory_tool_test
@@ -292,6 +314,9 @@ if(BUILD_TESTING)
         src/tools/web_search_tool.cpp
     )
     target_link_libraries(web_search_tool_test PRIVATE CURL::libcurl)
+    if(WIN32)
+        target_link_libraries(web_search_tool_test PRIVATE ws2_32)
+    endif()
     add_test(NAME web_search_tool COMMAND web_search_tool_test)
 
     add_executable(ics_exporter_tool_test

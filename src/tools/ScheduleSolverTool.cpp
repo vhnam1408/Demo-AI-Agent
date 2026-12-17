@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <optional>
 #include <utility>
 
@@ -14,6 +15,19 @@ using Json = nlohmann::json;
 auto utcSeconds(TimePoint point) {
     return std::chrono::duration_cast<std::chrono::seconds>(
         point.time_since_epoch()).count();
+}
+
+std::string formatLocalVn(TimePoint point) {
+    const auto vn = point + std::chrono::hours{7};
+    const auto dp = std::chrono::floor<std::chrono::days>(vn);
+    const std::chrono::year_month_day ymd{dp};
+    const std::chrono::hh_mm_ss hms{std::chrono::duration_cast<std::chrono::minutes>(vn - dp)};
+    return std::format("{:04}-{:02}-{:02} {:02}:{:02} (UTC+7)",
+                       static_cast<int>(ymd.year()),
+                       static_cast<unsigned>(ymd.month()),
+                       static_cast<unsigned>(ymd.day()),
+                       hms.hours().count(),
+                       hms.minutes().count());
 }
 
 const char* statusName(SchedulingStatus status) {
@@ -57,6 +71,29 @@ Json serializeSchedule(const Schedule& schedule) {
     return output;
 }
 
+Json serializeDisplayScheduleVn(const Schedule& schedule) {
+    Json output{{"fixed_events", Json::array()}, {"study_sessions", Json::array()}};
+    for (const auto& event : schedule.fixedEvents) {
+        output["fixed_events"].push_back({
+            {"id", event.id}, {"title", event.title},
+            {"start_local_vn", formatLocalVn(event.time.start)},
+            {"end_local_vn", formatLocalVn(event.time.end)},
+            {"duration_minutes", std::chrono::duration_cast<std::chrono::minutes>(event.time.end - event.time.start).count()}
+        });
+    }
+    for (const auto& session : schedule.studySessions) {
+        output["study_sessions"].push_back({
+            {"id", session.id}, {"task_id", session.taskId},
+            {"start_local_vn", formatLocalVn(session.time.start)},
+            {"end_local_vn", formatLocalVn(session.time.end)},
+            {"duration_minutes", std::chrono::duration_cast<std::chrono::minutes>(session.time.end - session.time.start).count()},
+            {"is_locked", session.isLocked},
+            {"status", sessionStatusName(session.status)}
+        });
+    }
+    return output;
+}
+
 Json serializePreview(const SchedulingResult& result,
                       const std::vector<Task>& tasks,
                       TimePoint now, TimePoint planningEnd,
@@ -71,6 +108,7 @@ Json serializePreview(const SchedulingResult& result,
         {"planning_window", {{"start_utc_seconds", utcSeconds(now)},
                              {"end_utc_seconds", utcSeconds(planningEnd)}}},
         {"proposed_schedule", serializeSchedule(result.proposedSchedule)},
+        {"display_schedule_vn", serializeDisplayScheduleVn(result.proposedSchedule)},
         {"tasks", Json::array()}, {"unscheduled_tasks", Json::array()},
         {"reasons", result.reasons}, {"error", nullptr}
     };
@@ -79,7 +117,9 @@ Json serializePreview(const SchedulingResult& result,
             ? Json(utcSeconds(*task.deadline)) : Json(nullptr);
         output["tasks"].push_back({
             {"task_id", task.id}, {"remaining_minutes", task.remainingMinutes},
-            {"official_deadline_utc_seconds", deadline}
+            {"official_deadline_utc_seconds", deadline},
+            {"official_deadline_local_vn", task.deadline.has_value() ? Json(formatLocalVn(*task.deadline)) : Json(nullptr)},
+            {"dependencies", task.dependencies}
         });
         if ((onlyTask.has_value() && task.id != *onlyTask)
             || task.status == TaskStatus::Done
@@ -145,7 +185,12 @@ std::string_view ScheduleSolverTool::name() const noexcept {
 }
 
 std::string_view ScheduleSolverTool::description() const noexcept {
-    return "Create a schedule or Recovery preview as JSON; never commits changes";
+    return "Preview scheduling directly from the already-loaded tasks, fixed events, locked sessions, "
+           "and missed sessions (no need to search files or memory for schedule state). "
+           "Arguments: {\"operation\":\"preview\"} or {\"operation\":\"recovery_preview\",\"missed_session_id\":\"ID\"}. "
+           "Run conflict_checker after a Scheduled/PartiallyScheduled preview; if status is Infeasible, "
+           "report the infeasible status, reasons, and missing minutes directly without retrying. "
+           "Preview never commits changes.";
 }
 
 ToolResult ScheduleSolverTool::execute(std::string_view input) {

@@ -89,6 +89,75 @@ int main() {
     check(!emptySearch.success, "Khong bat loi dau vao rong cho memory_search");
     std::cout << "[PASS] 4. Kiem tra Prepared Statement chong SQL Injection va bat loi dau vao.\n";
 
+    // 5. REM-204: Kiểm thử ranked keyword retrieval & tái hiện AGENT-02
+    check(saveTool.execute(R"({
+        "memory_id": "mem_study_time",
+        "content": "Tôi thường học hiệu quả nhất từ 19 giờ đến 21 giờ.",
+        "source_type": "preference",
+        "source_id": "study_habit"
+    })").success, "Luu memory AGENT-02 that bai");
+
+    check(saveTool.execute(R"({
+        "memory_id": "mem_study_other",
+        "content": "Lịch học môn Cấu trúc dữ liệu vào sáng thứ Ba.",
+        "source_type": "note",
+        "source_id": "CSC10004"
+    })").success, "Luu memory phu that bai");
+
+    // 5a. Non-contiguous Vietnamese keywords (AGENT-02 reproduction!)
+    const auto agent02Res = searchTool.execute(R"({"query": "khung giờ học hiệu quả", "limit": 5})");
+    check(agent02Res.success, "Tim kiem AGENT-02 that bai");
+    const auto agent02Json = nlohmann::json::parse(agent02Res.message);
+    check(agent02Json["count"].get<int>() >= 1, "AGENT-02 phai tim thay ban ghi khung gio hoc");
+    check(agent02Json["results"][0]["memory_id"] == "mem_study_time",
+          "AGENT-02 ban ghi top-1 phai la mem_study_time");
+    check(agent02Json["results"][0]["content"].get<std::string>().find("19 giờ đến 21 giờ") != std::string::npos,
+          "AGENT-02 phai tra ve dung noi dung 19 gio den 21 gio");
+
+    // 5b. Vietnamese capitalization & punctuation
+    const auto capRes = searchTool.execute(R"({"query": "HỌC HIỆU QUẢ?!", "limit": 5})");
+    check(capRes.success, "Tim kiem chu hoa tieng Viet + dau cau that bai");
+    const auto capJson = nlohmann::json::parse(capRes.message);
+    check(capJson["count"].get<int>() >= 1 && capJson["results"][0]["memory_id"] == "mem_study_time",
+          "Chu hoa tieng Viet va dau cau phai khop mem_study_time");
+
+    // 5c. Contiguous keywords outrank scattered matches & exact substring ranks highest
+    const auto singleKw = searchTool.execute("SQLite");
+    check(singleKw.success && nlohmann::json::parse(singleKw.message)["count"].get<int>() == 1,
+          "Single keyword match failed");
+
+    const auto multiContig = searchTool.execute("Cấu trúc dữ liệu");
+    check(multiContig.success &&
+          nlohmann::json::parse(multiContig.message)["results"][0]["memory_id"] == "mem_study_other",
+          "Multiple contiguous Vietnamese keywords failed");
+
+    // 5d. Unrelated query & no result
+    const auto unrelated = searchTool.execute("thời tiết Đà Lạt cuối tuần");
+    check(unrelated.success && nlohmann::json::parse(unrelated.message)["count"].get<int>() == 0,
+          "Unrelated query must return 0 results");
+
+    // 5e. Duplicate entries (same content with auto IDs) & limit enforcement
+    check(saveTool.execute("Ghi chú ôn thi Toán rời rạc").success, "Duplicate entry 1");
+    check(saveTool.execute("Ghi chú ôn thi Toán rời rạc").success, "Duplicate entry 2");
+    const auto dupSearch = searchTool.execute(R"({"query": "Toán rời rạc", "limit": 1})");
+    check(dupSearch.success && nlohmann::json::parse(dupSearch.message)["count"].get<int>() == 1,
+          "Limit=1 must cap duplicate results to 1");
+    const auto dupSearchAll = searchTool.execute(R"({"query": "Toán rời rạc", "limit": 5})");
+    check(dupSearchAll.success && nlohmann::json::parse(dupSearchAll.message)["count"].get<int>() == 2,
+          "Auto-generated memory IDs must not collide on rapid duplicate saves");
+
+    // 5f. Persistence after restart (new MemorySearchTool instance on same SQLite file)
+    {
+        MemorySearchTool restartedSearch(testDbPath);
+        const auto persistRes = restartedSearch.execute("giờ học hiệu quả nhất");
+        check(persistRes.success, "Persistence search after restart failed");
+        const auto persistJson = nlohmann::json::parse(persistRes.message);
+        check(persistJson["count"].get<int>() >= 1 &&
+              persistJson["results"][0]["memory_id"] == "mem_study_time",
+              "Persisted memory must be retrieved after restart");
+    }
+    std::cout << "[PASS] 5. REM-204 ranked keyword retrieval, Vietnamese UTF-8, AGENT-02 & persistence.\n";
+
     // Dọn dẹp file database nháp sau khi test xong
     std::filesystem::remove(testDbPath, ec);
     std::cout << "=== TAT CA TEST TASK-12 DA VUOT QUA [100% PASS] ===\n";

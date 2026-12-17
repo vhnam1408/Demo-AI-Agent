@@ -27,7 +27,8 @@ std::string_view ConflictCheckerTool::name() const noexcept {
 }
 
 std::string_view ConflictCheckerTool::description() const noexcept {
-    return "Check schedule conflicts and estimate burnout";
+    return "Validate the latest schedule_solver preview and estimate burnout. "
+           "Run schedule_solver first. Arguments: {}.";
 }
 
 ToolResult ConflictCheckerTool::execute(std::string_view input) {
@@ -38,9 +39,11 @@ ToolResult ConflictCheckerTool::execute(std::string_view input) {
     // Khi dùng chung khay, kiểm tra đúng bản lịch Tool 6 vừa tạo.
     if (proposalStore_) {
         const auto& latest = proposalStore_->latestProposal;
-        if (!latest || latest->status == SchedulingStatus::Infeasible
-            || latest->status == SchedulingStatus::NeedsConfirmation) {
+        if (!latest || latest->status == SchedulingStatus::NeedsConfirmation) {
             return {false, "Run schedule_solver before conflict_checker"};
+        }
+        if (latest->status == SchedulingStatus::Infeasible) {
+            return {false, "Latest schedule_solver preview is Infeasible (no valid complete schedule exists). Report the infeasible status, reasons, and missing minutes directly to the user without retrying."};
         }
         proposedSchedule_ = latest->proposedSchedule;
     }

@@ -64,6 +64,34 @@ bool isInsideStudyWindow(
         && shiftedEnd <= startDay + window.end;
 }
 
+long long localDayKey(TimePoint tp, const DailyStudyWindow& window) {
+    return std::chrono::floor<std::chrono::days>(tp + window.utcOffset)
+        .time_since_epoch().count();
+}
+
+std::chrono::minutes sessionDurationMinutes(const TimeSlot& slot) {
+    return std::chrono::duration_cast<std::chrono::minutes>(slot.end - slot.start);
+}
+
+std::chrono::minutes occupiedStudyMinutesOnDay(
+    const Schedule& schedule,
+    long long dayKey,
+    const DailyStudyWindow& window,
+    std::string_view excludeSessionId = {}
+) {
+    std::chrono::minutes total{0};
+    for (const StudySession& existing : schedule.studySessions) {
+        if (!excludeSessionId.empty() && existing.id == excludeSessionId) {
+            continue;
+        }
+        if (occupiesTime(existing.status) && existing.time.isValid()
+            && localDayKey(existing.time.start, window) == dayKey) {
+            total += sessionDurationMinutes(existing.time);
+        }
+    }
+    return total;
+}
+
 } // namespace
 
 ConstraintValidator::ConstraintValidator(DailyStudyWindow studyWindow)
@@ -172,6 +200,22 @@ ValidationResult ConstraintValidator::validateStudySession(
             result.add({
                 ConstraintViolationCode::OverlapsStudySession,
                 "Study session overlaps session " + existing.id,
+                task.id,
+                session.id
+            });
+        }
+    }
+
+    if (studyWindow_.maxDailyStudyMinutes.has_value()) {
+        const long long dayKey = localDayKey(session.time.start, studyWindow_);
+        const auto existingMinutes = occupiedStudyMinutesOnDay(
+            occupiedSchedule, dayKey, studyWindow_, session.id);
+        const auto candidateMinutes = sessionDurationMinutes(session.time);
+        if (existingMinutes + candidateMinutes > *studyWindow_.maxDailyStudyMinutes) {
+            result.add({
+                ConstraintViolationCode::DailyStudyLimitExceeded,
+                "Study session exceeds daily study limit of "
+                    + std::to_string(studyWindow_.maxDailyStudyMinutes->count()) + " minutes",
                 task.id,
                 session.id
             });

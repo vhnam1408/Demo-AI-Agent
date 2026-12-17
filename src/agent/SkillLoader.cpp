@@ -125,10 +125,17 @@ std::optional<Skill> SkillLoader::load(std::string_view filename) const {
         return std::nullopt;
     }
 
-    // 2. Chặn Path Traversal: filename không được chứa ký tự phân tách đường dẫn hoặc ".."
+    // 2. Chặn Path Traversal: filename không được chứa ký tự phân tách đường dẫn, ổ đĩa hoặc ".."
     if (filename.find("..") != std::string_view::npos ||
         filename.find('/') != std::string_view::npos ||
-        filename.find('\\') != std::string_view::npos) {
+        filename.find('\\') != std::string_view::npos ||
+        filename.find(':') != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    const std::filesystem::path filePath(
+        std::u8string_view(reinterpret_cast<const char8_t*>(filename.data()), filename.size()));
+    if (filePath.is_absolute() || filePath.has_parent_path()) {
         return std::nullopt;
     }
 
@@ -139,18 +146,17 @@ std::optional<Skill> SkillLoader::load(std::string_view filename) const {
         return std::nullopt;
     }
 
-    // 4. Xác định đường dẫn đầy đủ và kiểm tra giới hạn trong skillDirectory_
-    const auto targetPath = skillDirectory_ / filename;
+    // 4. Xác định đường dẫn đầy đủ và kiểm tra containment theo thành phần (chống sibling prefix & symlink escape)
+    const auto targetPath = skillDirectory_ / filePath;
     const auto canonicalBase = std::filesystem::weakly_canonical(skillDirectory_, ec);
-    if (ec) return std::nullopt;
+    if (ec || canonicalBase.empty()) return std::nullopt;
 
     const auto canonicalTarget = std::filesystem::weakly_canonical(targetPath, ec);
-    if (ec) return std::nullopt;
+    if (ec || canonicalTarget.empty()) return std::nullopt;
 
-    const auto baseStr = canonicalBase.lexically_normal().string();
-    const auto targetStr = canonicalTarget.lexically_normal().string();
-
-    if (!targetStr.starts_with(baseStr)) {
+    const auto relative = canonicalTarget.lexically_relative(canonicalBase);
+    if (relative.empty() || relative == std::filesystem::path(".") ||
+        relative.is_absolute() || *relative.begin() == std::filesystem::path("..")) {
         return std::nullopt; // Thoát ra ngoài phạm vi thư mục cho phép
     }
 

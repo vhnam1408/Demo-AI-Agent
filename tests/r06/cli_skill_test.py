@@ -1,5 +1,6 @@
 """HTTP mock only: run the real C++ CLI from a different working directory."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -42,9 +43,10 @@ def main():
                      ('explicit-fixture-directory', 'r06_alpha', ['--skills-dir', str(repo / 'tests/r06/fixtures')])]
             for index, (name, goal, extra) in enumerate(cases):
                 output = Path(work) / (name + '.json')
+                clean_env = {k: v for k, v in os.environ.items() if not k.startswith('EDUSCHEDULE_')}
                 response = subprocess.run([str(binary), '--agent', '--model', 'r06-http-mock',
                     '--url', f'http://127.0.0.1:{server.server_port}', '--goal', goal,
-                    '--output', str(output), *extra], cwd=work, capture_output=True, text=True, timeout=30)
+                    '--output', str(output), *extra], cwd=work, capture_output=True, text=True, timeout=30, env=clean_env)
                 assert response.returncode == 0, response.stderr
                 data = json.loads(output.read_text(encoding='utf-8'))
                 system = requests[index]['messages'][0]['content']

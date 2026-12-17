@@ -24,7 +24,7 @@ Hướng dẫn AI Agent xử lý các tình huống sinh viên bị trễ tiến
 2. Dùng `schedule_solver` với cờ recovery để sinh phương án bù giờ:
    ```json
    {
-     "action": "preview_recovery",
+     "operation": "recovery_preview",
      "missed_session_id": "session_oop_03"
    }
    ```

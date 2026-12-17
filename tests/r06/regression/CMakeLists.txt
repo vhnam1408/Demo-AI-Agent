@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.30)
 project(r06_available_regression LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,7 +33,35 @@ add_executable(r06_core03 "${REPO}/tests/core03_agent_integration_test.cpp"
     "${REPO}/src/models/Task.cpp" "${REPO}/src/models/TaskRepository.cpp")
 target_link_libraries(r06_core03 PRIVATE agent_core scheduler_core)
 add_test(NAME available_core03_agent COMMAND r06_core03)
+find_package(CURL REQUIRED)
+add_executable(r06_web_search "${REPO}/tests/web_search_tool_test.cpp"
+    "${REPO}/src/tools/web_search_tool.cpp")
+target_include_directories(r06_web_search PRIVATE "${REPO}/include" "${REPO}/src")
+target_link_libraries(r06_web_search PRIVATE CURL::libcurl)
+if(WIN32)
+    target_link_libraries(r06_web_search PRIVATE ws2_32)
+endif()
+add_test(NAME available_web_search_tool COMMAND r06_web_search)
+add_executable(r06_ics_exporter "${REPO}/tests/ics_exporter_tool_test.cpp"
+    "${REPO}/src/tools/ics_exporter_tool.cpp"
+    "${REPO}/src/tools/web_search_tool.cpp"
+    "${REPO}/src/harness/trajectory.cpp")
+target_include_directories(r06_ics_exporter PRIVATE "${REPO}/include" "${REPO}/src")
+target_link_libraries(r06_ics_exporter PRIVATE CURL::libcurl)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_libraries(r06_ics_exporter PRIVATE stdc++exp)
+endif()
+add_test(NAME available_ics_exporter_tool COMMAND r06_ics_exporter WORKING_DIRECTORY "${REPO}")
+add_executable(r06_ollama_client_smoke
+    "${REPO}/tests/ollama_client_smoke_test.cpp"
+    "${REPO}/src/client/ollama_client.cpp")
+target_include_directories(r06_ollama_client_smoke PRIVATE "${REPO}/include" "${REPO}/src")
+target_link_libraries(r06_ollama_client_smoke PRIVATE CURL::libcurl)
+add_test(NAME available_ollama_client COMMAND r06_ollama_client_smoke)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME available_ollama_http COMMAND "${Python3_EXECUTABLE}"
+    "${REPO}/tests/ollama_http_test.py" $<TARGET_FILE:ai_agent> $<TARGET_FILE:r06_ollama_client_smoke>)
+set_tests_properties(available_ollama_http PROPERTIES TIMEOUT 60)
 add_test(NAME r05_cli COMMAND "${Python3_EXECUTABLE}"
     "${REPO}/tests/r05/cli_test.py" $<TARGET_FILE:ai_agent>
     "${CMAKE_BINARY_DIR}/r05-results.json")

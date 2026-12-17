@@ -118,6 +118,68 @@ int main() {
     }
     std::cout << "  [PASS] 3. Dùng chung tệp SQLite với MemoryTool & đa hình ITaskRepository\n";
 
+    // 4. Lưu trữ bền vững lịch đã xác nhận (FixedEvents, StudySessions, StudyWindow, Atomic Rollback & Restart Read-back)
+    {
+        const auto schDbPath = std::filesystem::temp_directory_path() / "test_eduschedule_confirmed_schedule.db";
+        std::filesystem::remove(schDbPath, ec);
+        const TimePoint base = std::chrono::system_clock::now() + std::chrono::hours(24);
+        {
+            SqliteTaskRepository repo(schDbPath);
+            Task st1{"SCH_T1", "Do an OOP", "OOP", base + std::chrono::hours(48), 120, 120, Priority::High, TaskStatus::Todo, {}};
+            check(repo.add(st1), "Them task SCH_T1 de lien ket khoa ngoai");
+
+            Schedule confirmed;
+            confirmed.fixedEvents.push_back({"FE_1", "Ly thuyet OOP", {base, base + std::chrono::hours(2)}});
+            confirmed.studySessions.push_back({"SS_1", "SCH_T1", {base + std::chrono::hours(3), base + std::chrono::hours(4)}, true, SessionStatus::Planned});
+            confirmed.studySessions.push_back({"SS_2", "SCH_T1", {base + std::chrono::hours(5), base + std::chrono::hours(6)}, false, SessionStatus::Missed});
+            confirmed.studySessions.push_back({"SS_REC", "SCH_T1", {base + std::chrono::hours(7), base + std::chrono::hours(8)}, false, SessionStatus::Planned});
+
+            check(repo.saveConfirmedScheduleAtomic(confirmed, {{"SS_REC", "SS_2"}}),
+                  "saveConfirmedScheduleAtomic phai luu thanh cong");
+
+            // Kiểm tra rollback nguyên tử khi có session trỏ tới task_id không tồn tại (vi phạm FK)
+            Schedule broken = confirmed;
+            broken.studySessions.push_back({"SS_BAD", "NON_EXISTENT_TASK", {base + std::chrono::hours(9), base + std::chrono::hours(10)}, false, SessionStatus::Planned});
+            check(!repo.saveConfirmedScheduleAtomic(broken),
+                  "saveConfirmedScheduleAtomic phai that bai va rollback khi vi pham khoa ngoai");
+            check(repo.loadStudySessions().size() == 3,
+                  "Du lieu cu phai con nguyen ven sau rollback");
+
+            DailyStudyWindow win;
+            win.start = std::chrono::hours(18);
+            win.end = std::chrono::hours(22);
+            win.utcOffset = std::chrono::hours(7);
+            win.maxDailyStudyMinutes = std::chrono::minutes(180);
+            check(repo.saveStudyWindow(win), "Luu StudyWindow thanh cong");
+        }
+        // Mở lại DB (mô phỏng khởi động lại ứng dụng)
+        {
+            SqliteTaskRepository repo2(schDbPath);
+            const auto loaded = repo2.loadConfirmedSchedule();
+            check(loaded.fixedEvents.size() == 1 && loaded.fixedEvents[0].id == "FE_1",
+                  "FixedEvent phai doc lai duoc sau restart");
+            check(loaded.studySessions.size() == 3,
+                  "StudySessions phai doc lai duoc sau restart");
+            check(loaded.studySessions[0].isLocked && loaded.studySessions[1].status == SessionStatus::Missed,
+                  "Trang thai Locked va Missed phai giu nguyen sau restart");
+            const auto links = repo2.loadRecoveryLinks();
+            check(links.contains("SS_REC") && links.at("SS_REC") == "SS_2",
+                  "Lien ket phuc hoi recovered_from_session_id phai duoc luu");
+
+            check(repo2.updateStudySessionStatus("SS_1", SessionStatus::Completed, true),
+                  "Cap nhat trang thai Completed thanh cong");
+            check(repo2.moveStudySession("SS_REC", {base + std::chrono::hours(8), base + std::chrono::hours(9)}),
+                  "Di chuyen phien hoc thanh cong");
+
+            const auto loadedWin = repo2.loadStudyWindow();
+            check(loadedWin.start == std::chrono::hours(18)
+                  && loadedWin.maxDailyStudyMinutes == std::chrono::minutes(180),
+                  "StudyWindow & maxDailyStudyMinutes phai giu nguyen sau restart");
+        }
+        std::filesystem::remove(schDbPath, ec);
+    }
+    std::cout << "  [PASS] 4. Luu tru lich da xac nhan (FixedEvent, StudySession, Rollback, RecoveryLink, StudyWindow & Restart)\n";
+
     std::filesystem::remove(dbPath, ec);
     std::filesystem::remove(sharedDbPath, ec);
     std::cout << "=== ALL SQLITE TASK REPOSITORY TESTS PASSED! ===\n";

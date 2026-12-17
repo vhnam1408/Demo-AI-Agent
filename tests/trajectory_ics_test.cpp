@@ -158,6 +158,72 @@ int main() {
     std::print(
         "[PASS] Xuat file {} chuan RFC 5545 bang std::format & std::print thanh cong!\n",
         std::filesystem::absolute(sampleIcsPath).string());
+    std::filesystem::remove(sampleIcsPath);
+
+    // 3. REM-203: Kiểm thử RFC 5545 nâng cao (folding <= 75 octets, UTF-8 boundary, escape backslash, empty, invalid)
+    {
+        // 3a. Empty schedule vẫn sinh VCALENDAR hợp lệ không có VEVENT
+        const std::string emptyIcs = IcsExporter::toIcsString({}, fixedStamp);
+        check(emptyIcs.starts_with("BEGIN:VCALENDAR\r\n") && emptyIcs.ends_with("END:VCALENDAR\r\n"),
+              "Empty schedule must still emit valid VCALENDAR");
+        check(emptyIcs.find("BEGIN:VEVENT") == std::string::npos,
+              "Empty schedule must contain no VEVENT");
+
+        // 3b. Invalid TimeSlot (start >= end) và empty UID bị bỏ qua an toàn
+        const std::vector<IcsEvent> badEvents = {
+            {"bad-slot@test", "Invalid", "Desc", {slot1.end, slot1.start}},
+            {"", "Empty UID", "Desc", slot1}
+        };
+        const std::string badIcs = IcsExporter::toIcsString(badEvents, fixedStamp);
+        check(badIcs.find("BEGIN:VEVENT") == std::string::npos,
+              "Invalid datetime range or empty UID must not emit VEVENT");
+
+        // 3c. Escape backslash, comma, semicolon, CRLF/LF + Vietnamese long summary > 75 octets
+        const std::string longVnSummary =
+            "Ôn tập chuyên sâu Lập trình hướng đối tượng (OOP), Design Patterns; Smart Pointers \\ C++23 & Kiểm thử tích hợp toàn hệ thống năm học 2026";
+        const std::string longDesc =
+            "Đường dẫn: C:\\Study\\OOP, mục tiêu; hoàn thành 100%\r\nDòng 2: Kiểm tra gấp dòng UTF-8 tiếng Việt không cắt giữa ký tự đa byte.";
+        const std::vector<IcsEvent> vnEvents = {
+            {"vn-long-01@eduschedule.agent", longVnSummary, longDesc, slot1}
+        };
+        const std::string vnIcs = IcsExporter::toIcsString(vnEvents, fixedStamp);
+
+        // Kiểm tra từng dòng vật lý <= 75 octets và không có dòng nào bắt đầu hoặc kết thúc với byte UTF-8 bị cắt
+        std::size_t pos = 0;
+        bool sawFoldedContinuation = false;
+        while (pos < vnIcs.size()) {
+            const std::size_t crlf = vnIcs.find("\r\n", pos);
+            check(crlf != std::string::npos, "Every ICS line must terminate with CRLF");
+            const std::string_view line(vnIcs.data() + pos, crlf - pos);
+            check(line.size() <= 75, "RFC 5545 line exceeded 75 octets: len=" + std::to_string(line.size()));
+            if (!line.empty() && line[0] == ' ') {
+                sawFoldedContinuation = true;
+                // Byte ngay sau dấu cách nối tiếp không được là UTF-8 continuation byte (10xxxxxx)
+                if (line.size() > 1) {
+                    const unsigned char firstPayload = static_cast<unsigned char>(line[1]);
+                    check((firstPayload & 0xC0) != 0x80,
+                          "RFC 5545 folding split a multi-byte UTF-8 code point!");
+                }
+            }
+            pos = crlf + 2;
+        }
+        check(sawFoldedContinuation, "Long Vietnamese SUMMARY/DESCRIPTION must be folded with CRLF+SPACE");
+
+        // Unfold theo RFC 5545 §3.1 (xóa mọi "\r\n ") phải khôi phục nguyên vẹn text đã escape
+        std::string unfolded;
+        for (std::size_t i = 0; i < vnIcs.size(); ) {
+            if (i + 2 < vnIcs.size() && vnIcs[i] == '\r' && vnIcs[i + 1] == '\n' && vnIcs[i + 2] == ' ') {
+                i += 3;
+            } else {
+                unfolded.push_back(vnIcs[i++]);
+            }
+        }
+        check(unfolded.find("SUMMARY:" + IcsExporter::escapeText(longVnSummary) + "\r\n") != std::string::npos,
+              "Unfolded SUMMARY must match escaped Vietnamese text byte-for-byte");
+        check(unfolded.find("C:\\\\Study\\\\OOP\\, mục tiêu\\; hoàn thành 100%\\nDòng 2") != std::string::npos,
+              "Backslash, comma, semicolon, and CRLF escaping must be preserved after unfolding");
+    }
+    std::print("[PASS] REM-203 RFC 5545 line folding (<=75 octets), UTF-8 boundary, escaping & edge cases!\n");
     std::print("=== TAT CA TEST TASK-16 DA VUOT QUA [100% PASS] ===\n");
     return 0;
 }

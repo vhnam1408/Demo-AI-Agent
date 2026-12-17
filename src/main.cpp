@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 using namespace edu_schedule;
@@ -71,9 +72,10 @@ void print_usage() {
               << "  ai_agent --model TEN_MODEL --text assets/chat_prompt.txt\n"
               << "  ai_agent --model TEN_MODEL_VISION --image assets/timetable.png\n"
               << "Tuy chon: --url URL --output FILE --temperature 0.2\n"
-              << "          --max-tokens 256 --timeout-ms 120000\n"
-              << "          --connect-timeout-ms 10000 --insecure\n"
-              << "Model tren Kaggle: --url la URL ngrok, khong phai localhost cua may Windows.\n";
+              << "          --max-tokens 256 --timeout-ms 600000\n"
+              << "          --connect-timeout-ms 10000 --insecure (chi dung local, khong dung cho kaggle_remote)\n"
+              << "Bien moi truong Kaggle (Cell 14): EDUSCHEDULE_BACKEND, EDUSCHEDULE_API_BASE_URL,\n"
+              << "          EDUSCHEDULE_API_USERNAME, EDUSCHEDULE_API_PASSWORD, EDUSCHEDULE_MODEL (hoac MODEL).\n";
 }
 
 // Dung chung cho tham so dong lenh va phan nhap truc tiep.
@@ -95,6 +97,9 @@ std::string ask(const std::string& label, const std::string& default_value = "")
 }
 
 int run_application(int argc, char* argv[]) {
+    if (argc > 1 && std::string_view(argv[1]) == "--api") {
+        return run_api_application(argc, argv);
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--schedule") {
         return run_schedule_application(argc, argv);
     }
@@ -121,19 +126,25 @@ int run_application(int argc, char* argv[]) {
         // 1. Đọc cấu hình. Tên model phải đúng với model đã cài trong Ollama.
         LLMConfig config;
         config.model_name.clear();
+        bool has_explicit_url = false;
+        bool has_explicit_timeout = false;
         std::string text_path, image_path;
         std::string prompt;
         std::string output_path = "output/result.json";
         if (argc == 1) {
+            apply_env_config(config, false, false);
+            apply_env_model(config.model_name);
             std::cout << "\nTASK-09: Windows exe -> Ollama API\n"
-                      << "Neu model tren Kaggle, dan URL ngrok vao dong URL.\n";
+                      << "Neu model tren Kaggle, dat EDUSCHEDULE_* hoac dan URL ngrok vao dong URL.\n";
             config.base_url = ask("URL Ollama", config.base_url);
-            config.model_name = ask("Model/tag da cai", "qwen3.8:27b");
+            config.model_name = ask("Model/tag da cai", config.model_name.empty() ? "qwen4-35b-a3b" : config.model_name);
             config.temperature = static_cast<float>(read_number(ask("Temperature 0..2", "0.2")));
             config.max_tokens = static_cast<int>(read_positive_integer(ask("Max tokens", "512")));
-            config.timeout_ms = read_positive_integer(ask("Timeout tong ms", "300000"));
+            config.timeout_ms = read_positive_integer(ask("Timeout tong ms", std::to_string(config.timeout_ms)));
             prompt = ask("Cau hoi thu", "15 + 17 bang bao nhieu?");
             output_path = ask("File JSON dau ra", output_path);
+            has_explicit_url = true;
+            has_explicit_timeout = true;
         }
         for (int i = 1; i < argc; ++i) {
             std::string option = argv[i];
@@ -145,7 +156,7 @@ int run_application(int argc, char* argv[]) {
             if (i + 1 >= argc) throw std::runtime_error("Thieu gia tri cho " + option);
             std::string value = argv[++i];
             if (option == "--model") config.model_name = value;
-            else if (option == "--url") config.base_url = value;
+            else if (option == "--url") { config.base_url = value; has_explicit_url = true; }
             else if (option == "--text") text_path = value;
             else if (option == "--image") image_path = value;
             else if (option == "--output") output_path = value;
@@ -157,11 +168,13 @@ int run_application(int argc, char* argv[]) {
                        option == "--connect-timeout-ms") {
                 long number = read_positive_integer(value);
                 if (option == "--max-tokens") config.max_tokens = static_cast<int>(number);
-                else if (option == "--timeout-ms") config.timeout_ms = number;
+                else if (option == "--timeout-ms") { config.timeout_ms = number; has_explicit_timeout = true; }
                 else config.connect_timeout_ms = number;
             }
             else throw std::runtime_error("Tham so khong hop le: " + option);
         }
+        apply_env_config(config, has_explicit_url, has_explicit_timeout);
+        apply_env_model(config.model_name);
         if (config.model_name.empty()) throw std::runtime_error("Can truyen --model TEN_MODEL.");
         bool has_text = !text_path.empty() || !prompt.empty();
         bool has_image = !image_path.empty();
@@ -182,13 +195,19 @@ int run_application(int argc, char* argv[]) {
                 "Describe what you can see in this image. Do not guess unreadable text.", {*image});
         }
 
-        // 3. Gửi HTTP qua OllamaClient. Guard tự dọn tài nguyên curl khi ra khỏi khối.
+        // 3. Gửi HTTP qua factory LLMClient. Guard tự dọn tài nguyên curl khi ra khỏi khối.
         CurlGlobalGuard curl_guard;
-        OllamaClient client(config);
+        auto created_client = create_llm_client(config);
+        if (!created_client) {
+            std::cerr << "Loi " << to_string(created_client.error().type)
+                      << ": " << created_client.error().message << '\n';
+            return 1;
+        }
+        std::unique_ptr<LLMClient> client = std::move(*created_client);
         std::cout << "URL: " << config.base_url << '\n'
                   << "Dang goi model: " << config.model_name << '\n';
         // Text và ảnh đều dùng chung hàm chat(), đúng giao diện trong đề bài.
-        LLMResult response = client.chat({message});
+        LLMResult response = client->chat({message});
         if (!response) {
             const LLMError& error = response.error();
             std::cerr << "Loi " << to_string(error.type)
@@ -206,12 +225,57 @@ int run_application(int argc, char* argv[]) {
     }
 }
 
+#ifdef _WIN32
+namespace {
+struct LocalFreeDeleter {
+    void operator()(LPWSTR* ptr) const noexcept {
+        if (ptr) LocalFree(ptr);
+    }
+};
+
+// Chuyển đổi argv Windows (UTF-16 từ GetCommandLineW) sang UTF-8 chuẩn
+// để tiếng Việt trong --goal / đường dẫn không gây lỗi invalid UTF-8 trong JSON.
+bool build_utf8_argv(std::vector<std::string>& storage, std::vector<char*>& out_argv) {
+    int wargc = 0;
+    std::unique_ptr<LPWSTR, LocalFreeDeleter> wargv(CommandLineToArgvW(GetCommandLineW(), &wargc));
+    if (!wargv || wargc <= 0) return false;
+    storage.clear();
+    storage.reserve(static_cast<std::size_t>(wargc));
+    for (int i = 0; i < wargc; ++i) {
+        const wchar_t* wide = wargv.get()[i];
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) return false;
+        std::string utf8(static_cast<std::size_t>(needed - 1), '\0');
+        if (needed > 1) {
+            WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.data(), needed - 1, nullptr, nullptr);
+        }
+        storage.push_back(std::move(utf8));
+    }
+    out_argv.clear();
+    out_argv.reserve(storage.size() + 1);
+    for (auto& arg : storage) out_argv.push_back(arg.data());
+    out_argv.push_back(nullptr);
+    return true;
+}
+} // namespace
+#endif
+
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
-#endif
+    std::vector<std::string> utf8_storage;
+    std::vector<char*> utf8_argv;
+    int effective_argc = argc;
+    char** effective_argv = argv;
+    if (build_utf8_argv(utf8_storage, utf8_argv)) {
+        effective_argc = static_cast<int>(utf8_storage.size());
+        effective_argv = utf8_argv.data();
+    }
+    int exit_code = run_application(effective_argc, effective_argv);
+#else
     int exit_code = run_application(argc, argv);
+#endif
 #ifdef _WIN32
     // Mo exe bang double-click thi giu cua so de doc ket qua hoac loi.
     if (argc == 1) {
